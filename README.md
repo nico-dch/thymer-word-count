@@ -1,6 +1,6 @@
 # thymer-word-count
 
-A global [Thymer](https://thymer.com/) plugin that displays live **word and character counts** for the active note — and for any **selected text** — in the bottom status bar.
+A global [Thymer](https://thymer.com/) plugin that displays live **word and character counts** for the active note, and for any **selected text**, in the bottom status bar.
 
 Inspired by Obsidian's [Better Word Count](https://github.com/lukeleppan/better-word-count).
 
