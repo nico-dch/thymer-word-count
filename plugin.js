@@ -6,7 +6,8 @@
  *
  * - Multilingual word counting (Latin, accented scripts, Cyrillic, Greek,
  *   Arabic, Hebrew, Korean Hangul, Chinese Hanzi, Japanese Hiragana/Katakana/Kanji)
- * - Fast O(1) incremental line-item delta updates with automatic fallback recalc
+ * - Instant (~16ms / next-frame) live DOM delta overlay while typing, seamlessly
+ *   reconciling with Thymer's authoritative incremental line-item events
  * - Live text selection counting inside the active note panel
  * - Clickable status bar menu to switch display modes, toggle options, and view
  *   detailed note statistics (words, characters, sentences, lines, reading time, pages)
@@ -64,6 +65,106 @@ const WORD_REGEX = new RegExp(
 
 const HAS_ALNUM_REGEX = /[\p{L}\p{N}]/u;
 const SENTENCE_SPLIT_REGEX = /(?<=[。！？])|(?<=[.!?]["'”’)\]]*)(?=\s+|$)/u;
+const HAS_SURROGATE_REGEX = /[\uD800-\uDFFF]/;
+const ZERO_WIDTH_REGEX = /[\u200B\uFEFF]/g;
+
+const IGNORED_TAGS = new Set([
+	'SCRIPT',
+	'STYLE',
+	'SVG',
+	'NOSCRIPT',
+	'BUTTON',
+	'SELECT',
+	'OPTION',
+	'INPUT',
+	'TEXTAREA',
+	'HEAD',
+	'META'
+]);
+
+const BLOCK_TAGS = new Set([
+	'DIV',
+	'LI',
+	'P',
+	'H1',
+	'H2',
+	'H3',
+	'H4',
+	'H5',
+	'H6',
+	'BLOCKQUOTE',
+	'PRE',
+	'TD',
+	'TH',
+	'ARTICLE',
+	'SECTION'
+]);
+
+const IGNORED_CLASS_REGEX =
+	/(?:^|\s|[-_])(?:caret|cursor|tooltip|spinner|placeholder|dropdown|toaster|statusbar|backlink|backlinks|properties)(?:$|\s|[-_])/i;
+
+const NON_EDIT_KEYS = new Set([
+	'ArrowUp',
+	'ArrowDown',
+	'ArrowLeft',
+	'ArrowRight',
+	'Home',
+	'End',
+	'PageUp',
+	'PageDown',
+	'Escape',
+	'Shift',
+	'Control',
+	'Alt',
+	'Meta',
+	'CapsLock',
+	'NumLock',
+	'ScrollLock',
+	'Tab',
+	'ContextMenu',
+	'F1',
+	'F2',
+	'F3',
+	'F4',
+	'F5',
+	'F6',
+	'F7',
+	'F8',
+	'F9',
+	'F10',
+	'F11',
+	'F12'
+]);
+
+const LIVE_INPUT_WINDOW_MS = 300;
+const FALLBACK_STALE_MS = 1800;
+
+/** @type {Map<string, Intl.NumberFormat | null>} */
+const NUMBER_FORMATTER_CACHE = new Map();
+
+/**
+ * Count Unicode code points without allocating an array on the BMP fast path.
+ * @param {string} str
+ * @returns {number}
+ */
+function countCodePoints(str) {
+	if (!str) return 0;
+	if (!HAS_SURROGATE_REGEX.test(str)) {
+		return str.length;
+	}
+	let count = 0;
+	for (let i = 0; i < str.length; i++) {
+		const code = str.charCodeAt(i);
+		if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) {
+			const next = str.charCodeAt(i + 1);
+			if (next >= 0xdc00 && next <= 0xdfff) {
+				i += 1;
+			}
+		}
+		count += 1;
+	}
+	return count;
+}
 
 /**
  * Count words in a string across space-delimited and CJK scripts.
@@ -83,9 +184,13 @@ function countWords(text) {
  */
 function countCharacters(text) {
 	if (!text) return { characters: 0, charactersNoSpaces: 0 };
-	const withoutLineBreaks = text.replace(/[\r\n]+/g, '');
-	const characters = Array.from(withoutLineBreaks).length;
-	const charactersNoSpaces = Array.from(withoutLineBreaks.replace(/\s+/g, '')).length;
+	const withoutLineBreaks =
+		text.indexOf('\n') === -1 && text.indexOf('\r') === -1
+			? text
+			: text.replace(/[\r\n]+/g, '');
+	const characters = countCodePoints(withoutLineBreaks);
+	const withoutSpaces = withoutLineBreaks.replace(/\s+/g, '');
+	const charactersNoSpaces = countCodePoints(withoutSpaces);
 	return { characters, charactersNoSpaces };
 }
 
@@ -197,18 +302,144 @@ function isCountableLineType(type) {
 }
 
 /**
- * Format an integer with optional locale grouping.
+ * Determine whether a DOM element is non-content UI chrome (carets, icons, tooltips, etc.).
+ * @param {any} el
+ * @returns {boolean}
+ */
+function isSkippedElement(el) {
+	if (!el || el.nodeType !== 1) return false;
+	const tag = el.tagName;
+	if (tag && IGNORED_TAGS.has(tag)) return true;
+	if (typeof el.getAttribute === 'function' && el.getAttribute('aria-hidden') === 'true') {
+		return true;
+	}
+	const cls = typeof el.className === 'string' ? el.className : '';
+	if (cls) {
+		if (cls === 'ti' || cls.includes(' ti ') || cls.startsWith('ti ') || cls.includes('ti-')) {
+			return true;
+		}
+		if (IGNORED_CLASS_REGEX.test(cls)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/**
+ * Check if a DOM node or any of its ancestors up to rootEl is non-content UI chrome.
+ * @param {any} node
+ * @param {any} rootEl
+ * @returns {boolean}
+ */
+function isInsideIgnoredArea(node, rootEl) {
+	let cur = node && node.nodeType === 1 ? node : node && node.parentElement;
+	while (cur && cur !== rootEl) {
+		if (isSkippedElement(cur)) return true;
+		cur = cur.parentElement;
+	}
+	return false;
+}
+
+/**
+ * Fast, reflow-free live text extraction from a line DOM node,
+ * stripping zero-width editor caret placeholders and skipping UI/icon overlays.
+ *
+ * @param {any} rootNode
+ * @param {{ oldTextByNode?: Map<any, string>, skipNodes?: Set<any>, removedByParent?: Map<any, any[]> }} [beforeCtx]
+ * @returns {string}
+ */
+function extractLiveTextFromNode(rootNode, beforeCtx) {
+	if (!rootNode) return '';
+	const parts = [];
+
+	const walk = (node) => {
+		if (!node) return;
+		if (beforeCtx && beforeCtx.skipNodes && beforeCtx.skipNodes.has(node)) {
+			return;
+		}
+		if (node.nodeType === 3) {
+			let val =
+				beforeCtx && beforeCtx.oldTextByNode && beforeCtx.oldTextByNode.has(node)
+					? beforeCtx.oldTextByNode.get(node)
+					: node.nodeValue;
+			if (val) {
+				if (val.indexOf('\u200B') !== -1 || val.indexOf('\uFEFF') !== -1) {
+					val = val.replace(ZERO_WIDTH_REGEX, '');
+				}
+				if (val) parts.push(val);
+			}
+			return;
+		}
+		if (node.nodeType !== 1) return;
+		if (isSkippedElement(node)) return;
+		if (node.tagName === 'BR') {
+			parts.push('\n');
+			return;
+		}
+		const children = node.childNodes;
+		if (children) {
+			for (let i = 0; i < children.length; i++) {
+				walk(children[i]);
+			}
+		}
+		if (beforeCtx && beforeCtx.removedByParent && beforeCtx.removedByParent.has(node)) {
+			const removed = beforeCtx.removedByParent.get(node);
+			for (const rNode of removed) {
+				walk(rNode);
+			}
+		}
+	};
+
+	walk(rootNode);
+	return parts.join('');
+}
+
+/**
+ * Check if an element carries a known line item GUID attribute.
+ * @param {any} el
+ * @param {Map<string, any>} byLineGuid
+ * @returns {string | null}
+ */
+function matchElementLineGuid(el, byLineGuid) {
+	if (!el || el.nodeType !== 1 || !byLineGuid || byLineGuid.size === 0) return null;
+	if (typeof el.getAttribute === 'function') {
+		const attrs = ['data-guid', 'data-item-guid', 'data-line-guid', 'data-id', 'id'];
+		for (const attr of attrs) {
+			const val = el.getAttribute(attr);
+			if (val && byLineGuid.has(val)) return val;
+		}
+	}
+	if (el.dataset && typeof el.dataset === 'object') {
+		for (const key in el.dataset) {
+			const val = el.dataset[key];
+			if (val && byLineGuid.has(val)) return val;
+		}
+	}
+	return null;
+}
+
+/**
+ * Format an integer with optional locale grouping using a cached Intl.NumberFormat.
  * @param {number} n
  * @param {string} [locale]
  * @returns {string}
  */
 function formatNumber(n, locale) {
 	const safe = Number.isFinite(n) ? Math.max(0, Math.round(n)) : 0;
-	try {
-		return locale ? safe.toLocaleString(locale) : safe.toLocaleString();
-	} catch {
-		return String(safe);
+	const key = locale || '';
+	let formatter = NUMBER_FORMATTER_CACHE.get(key);
+	if (formatter === undefined) {
+		try {
+			formatter =
+				typeof Intl !== 'undefined' && typeof Intl.NumberFormat === 'function'
+					? new Intl.NumberFormat(key || undefined)
+					: null;
+		} catch {
+			formatter = null;
+		}
+		NUMBER_FORMATTER_CACHE.set(key, formatter);
 	}
+	return formatter ? formatter.format(safe) : String(safe);
 }
 
 /**
@@ -310,7 +541,16 @@ class Plugin extends AppPlugin {
 	_activeDropdown = null;
 	_activeToaster = null;
 	_selectionTimer = null;
+	_selectionRaf = null;
+	_renderRaf = null;
+	_renderTimer = null;
+	_fallbackStaleTimer = null;
 	_onSelectionChange = null;
+	_onKeyDown = null;
+	_onEditInput = null;
+	_panelObserver = null;
+	_observedPanelEl = null;
+	_lastEditInputAt = 0;
 
 	_activeRecordGuid = null;
 	_activeRecordName = '';
@@ -327,6 +567,12 @@ class Plugin extends AppPlugin {
 	_recalcInProgress = false;
 	_recalcDirty = false;
 
+	/** @type {Map<string, { baseStats: { words: number, characters: number, charactersNoSpaces: number, sentences: number }, liveStats: { words: number, characters: number, charactersNoSpaces: number, sentences: number }, liveText: string }>} */
+	_liveByGuid = new Map();
+
+	/** @type {Map<any, { baseStats: { words: number, characters: number, charactersNoSpaces: number, sentences: number }, liveStats: { words: number, characters: number, charactersNoSpaces: number, sentences: number }, liveText: string }>} */
+	_liveByElement = new Map();
+
 	/** @type {{ words: number, characters: number, charactersNoSpaces: number, sentences: number } | null} */
 	_selectionStats = null;
 
@@ -334,6 +580,9 @@ class Plugin extends AppPlugin {
 	_userNameCache = new Map();
 
 	_settings = normalizeSettings(null);
+	_lastRenderedLabel = null;
+	_lastRenderedTooltip = null;
+	_lastVisible = null;
 
 	onLoad() {
 		this._unloaded = false;
@@ -343,6 +592,13 @@ class Plugin extends AppPlugin {
 		this._activeDropdown = null;
 		this._activeToaster = null;
 		this._selectionTimer = null;
+		this._selectionRaf = null;
+		this._renderRaf = null;
+		this._renderTimer = null;
+		this._fallbackStaleTimer = null;
+		this._panelObserver = null;
+		this._observedPanelEl = null;
+		this._lastEditInputAt = 0;
 
 		this._activeRecordGuid = null;
 		this._activeRecordName = '';
@@ -355,11 +611,16 @@ class Plugin extends AppPlugin {
 		this._totalLines = 0;
 
 		this._byLineGuid = new Map();
+		this._liveByGuid = new Map();
+		this._liveByElement = new Map();
 		this._recalcInProgress = false;
 		this._recalcDirty = false;
 
 		this._selectionStats = null;
 		this._userNameCache = new Map();
+		this._lastRenderedLabel = null;
+		this._lastRenderedTooltip = null;
+		this._lastVisible = null;
 
 		this._settings = this._readSettings();
 		this._rebuildUserCache();
@@ -417,11 +678,7 @@ class Plugin extends AppPlugin {
 			})
 		);
 
-		this._onSelectionChange = () => this._scheduleSelectionUpdate();
-		if (typeof document !== 'undefined' && document.addEventListener) {
-			document.addEventListener('selectionchange', this._onSelectionChange);
-		}
-
+		this._setupDomListeners();
 		this._registerEvents();
 		this._refreshFromActivePanel();
 	}
@@ -433,15 +690,25 @@ class Plugin extends AppPlugin {
 			clearTimeout(this._selectionTimer);
 			this._selectionTimer = null;
 		}
-
-		if (
-			this._onSelectionChange &&
-			typeof document !== 'undefined' &&
-			document.removeEventListener
-		) {
-			document.removeEventListener('selectionchange', this._onSelectionChange);
-			this._onSelectionChange = null;
+		if (this._selectionRaf != null && typeof cancelAnimationFrame === 'function') {
+			cancelAnimationFrame(this._selectionRaf);
+			this._selectionRaf = null;
 		}
+		if (this._renderRaf != null && typeof cancelAnimationFrame === 'function') {
+			cancelAnimationFrame(this._renderRaf);
+			this._renderRaf = null;
+		}
+		if (this._renderTimer != null) {
+			clearTimeout(this._renderTimer);
+			this._renderTimer = null;
+		}
+		if (this._fallbackStaleTimer != null) {
+			clearTimeout(this._fallbackStaleTimer);
+			this._fallbackStaleTimer = null;
+		}
+
+		this._disconnectPanelObserver();
+		this._teardownDomListeners();
 
 		if (Array.isArray(this._eventIds) && this.events && typeof this.events.off === 'function') {
 			for (const id of this._eventIds) {
@@ -484,13 +751,329 @@ class Plugin extends AppPlugin {
 			this._statusBarItem = null;
 		}
 
-		if (this._byLineGuid) {
-			this._byLineGuid.clear();
-		}
-		if (this._userNameCache) {
-			this._userNameCache.clear();
-		}
+		if (this._byLineGuid) this._byLineGuid.clear();
+		if (this._liveByGuid) this._liveByGuid.clear();
+		if (this._liveByElement) this._liveByElement.clear();
+		if (this._userNameCache) this._userNameCache.clear();
 		this._selectionStats = null;
+	}
+
+	_setupDomListeners() {
+		if (typeof document === 'undefined' || !document.addEventListener) return;
+
+		this._onSelectionChange = () => this._scheduleSelectionUpdate();
+		document.addEventListener('selectionchange', this._onSelectionChange);
+
+		this._onKeyDown = (e) => {
+			if (!e || !this._activeRecordGuid) return;
+			const key = e.key;
+			if (!key || NON_EDIT_KEYS.has(key)) return;
+			if (e.ctrlKey || e.metaKey) {
+				const lower = key.toLowerCase();
+				if (lower !== 'v' && lower !== 'x' && lower !== 'z' && lower !== 'y') {
+					return;
+				}
+			}
+			this._lastEditInputAt = Date.now();
+		};
+		this._onEditInput = () => {
+			if (!this._activeRecordGuid) return;
+			this._lastEditInputAt = Date.now();
+		};
+
+		const opts = { capture: true, passive: true };
+		document.addEventListener('keydown', this._onKeyDown, opts);
+		document.addEventListener('beforeinput', this._onEditInput, opts);
+		document.addEventListener('input', this._onEditInput, opts);
+		document.addEventListener('paste', this._onEditInput, opts);
+		document.addEventListener('cut', this._onEditInput, opts);
+		document.addEventListener('compositionupdate', this._onEditInput, opts);
+		document.addEventListener('compositionend', this._onEditInput, opts);
+	}
+
+	_teardownDomListeners() {
+		if (typeof document === 'undefined' || !document.removeEventListener) return;
+
+		if (this._onSelectionChange) {
+			document.removeEventListener('selectionchange', this._onSelectionChange);
+			this._onSelectionChange = null;
+		}
+
+		const opts = { capture: true, passive: true };
+		if (this._onKeyDown) {
+			document.removeEventListener('keydown', this._onKeyDown, opts);
+			this._onKeyDown = null;
+		}
+		if (this._onEditInput) {
+			document.removeEventListener('beforeinput', this._onEditInput, opts);
+			document.removeEventListener('input', this._onEditInput, opts);
+			document.removeEventListener('paste', this._onEditInput, opts);
+			document.removeEventListener('cut', this._onEditInput, opts);
+			document.removeEventListener('compositionupdate', this._onEditInput, opts);
+			document.removeEventListener('compositionend', this._onEditInput, opts);
+			this._onEditInput = null;
+		}
+	}
+
+	_attachPanelObserver(panelEl) {
+		if (typeof MutationObserver !== 'function') return;
+		if (!panelEl) {
+			this._disconnectPanelObserver();
+			return;
+		}
+		if (this._observedPanelEl === panelEl && this._panelObserver) return;
+
+		this._disconnectPanelObserver();
+		this._observedPanelEl = panelEl;
+		this._panelObserver = new MutationObserver((mutations) => {
+			this._handlePanelMutations(mutations);
+		});
+		try {
+			this._panelObserver.observe(panelEl, {
+				characterData: true,
+				characterDataOldValue: true,
+				childList: true,
+				subtree: true
+			});
+		} catch {
+			this._disconnectPanelObserver();
+		}
+	}
+
+	_disconnectPanelObserver() {
+		if (this._panelObserver) {
+			try {
+				this._panelObserver.disconnect();
+			} catch {
+				// Ignore
+			}
+			this._panelObserver = null;
+		}
+		this._observedPanelEl = null;
+	}
+
+	_clearLiveOverlays() {
+		if (this._liveByGuid) this._liveByGuid.clear();
+		if (this._liveByElement) this._liveByElement.clear();
+		if (this._fallbackStaleTimer != null) {
+			clearTimeout(this._fallbackStaleTimer);
+			this._fallbackStaleTimer = null;
+		}
+	}
+
+	_scheduleFallbackStaleCleanup() {
+		if (this._fallbackStaleTimer != null) {
+			clearTimeout(this._fallbackStaleTimer);
+		}
+		this._fallbackStaleTimer = setTimeout(() => {
+			this._fallbackStaleTimer = null;
+			if (this._unloaded) return;
+			if (this._liveByElement && this._liveByElement.size > 0) {
+				this._liveByElement.clear();
+				this._scheduleStatusBarUpdate();
+			}
+		}, FALLBACK_STALE_MS);
+	}
+
+	/**
+	 * Process live DOM mutations inside the active panel right after user editing input
+	 * so the word and character counts refresh on the very next animation frame.
+	 * @param {MutationRecord[]} mutations
+	 */
+	_handlePanelMutations(mutations) {
+		if (this._unloaded || !this._activeRecordGuid || this._recalcInProgress) return;
+		if (Date.now() - this._lastEditInputAt > LIVE_INPUT_WINDOW_MS) return;
+
+		const panelEl = this._observedPanelEl;
+		if (!panelEl) return;
+
+		let updated = false;
+		/** @type {Map<any, MutationRecord[]>} */
+		const fallbackMutationsByBlock = new Map();
+
+		for (const m of mutations) {
+			if (!m || !m.target) continue;
+			if (m.type !== 'characterData' && m.type !== 'childList') continue;
+
+			// Ignore childList mutations that only add/remove skipped UI nodes (e.g. caret movement)
+			if (m.type === 'childList') {
+				let hasRelevantNode = false;
+				if (m.addedNodes) {
+					for (let i = 0; i < m.addedNodes.length; i++) {
+						const n = m.addedNodes[i];
+						if (n.nodeType === 3 || (n.nodeType === 1 && !isSkippedElement(n))) {
+							hasRelevantNode = true;
+							break;
+						}
+					}
+				}
+				if (!hasRelevantNode && m.removedNodes) {
+					for (let i = 0; i < m.removedNodes.length; i++) {
+						const n = m.removedNodes[i];
+						if (n.nodeType === 3 || (n.nodeType === 1 && !isSkippedElement(n))) {
+							hasRelevantNode = true;
+							break;
+						}
+					}
+				}
+				if (!hasRelevantNode) continue;
+			}
+
+			if (isInsideIgnoredArea(m.target, panelEl)) continue;
+
+			// Path 1: Try matching an ancestor DOM element to a known line-item GUID
+			let cur = m.target.nodeType === 1 ? m.target : m.target.parentElement;
+			let matchedGuid = null;
+			let matchedEl = null;
+			let blockEl = null;
+
+			while (cur && cur !== panelEl) {
+				if (isSkippedElement(cur)) {
+					matchedGuid = null;
+					matchedEl = null;
+					blockEl = null;
+					break;
+				}
+				if (!matchedGuid) {
+					const guid = matchElementLineGuid(cur, this._byLineGuid);
+					if (guid) {
+						matchedGuid = guid;
+						matchedEl = cur;
+					}
+				}
+				if (!blockEl && BLOCK_TAGS.has(cur.tagName)) {
+					blockEl = cur;
+				}
+				cur = cur.parentElement;
+			}
+
+			if (matchedGuid && matchedEl) {
+				const committed = this._byLineGuid.get(matchedGuid);
+				if (!committed) continue;
+				if (committed.lines === 0 && !committed.isCodeLine) continue;
+				if (!this._settings.includeCodeBlocks && (committed.isCodeBlock || committed.isCodeLine)) {
+					continue;
+				}
+				const liveText = extractLiveTextFromNode(matchedEl);
+				const liveStats = computeTextStats(liveText);
+				this._liveByGuid.set(matchedGuid, {
+					baseStats: committed,
+					liveStats,
+					liveText
+				});
+				updated = true;
+				continue;
+			}
+
+			// Path 2: Fallback block container tracking when line GUIDs are not on DOM attributes
+			if (blockEl && blockEl !== panelEl) {
+				if (!this._settings.includeCodeBlocks) {
+					let codeCheck = blockEl;
+					let inCode = false;
+					while (codeCheck && codeCheck !== panelEl) {
+						if (codeCheck.tagName === 'PRE' || codeCheck.tagName === 'CODE') {
+							inCode = true;
+							break;
+						}
+						codeCheck = codeCheck.parentElement;
+					}
+					if (inCode) continue;
+				}
+				// Avoid nested double-counting if an ancestor block is already tracked
+				let trackedBlock = blockEl;
+				let anc = blockEl.parentElement;
+				while (anc && anc !== panelEl) {
+					if (this._liveByElement.has(anc)) {
+						trackedBlock = anc;
+						break;
+					}
+					anc = anc.parentElement;
+				}
+				let list = fallbackMutationsByBlock.get(trackedBlock);
+				if (!list) {
+					list = [];
+					fallbackMutationsByBlock.set(trackedBlock, list);
+				}
+				list.push(m);
+			}
+		}
+
+		for (const [blockEl, blockMuts] of fallbackMutationsByBlock.entries()) {
+			const liveText = extractLiveTextFromNode(blockEl);
+			const liveStats = computeTextStats(liveText);
+
+			const existing = this._liveByElement.get(blockEl);
+			if (existing) {
+				existing.liveStats = liveStats;
+				existing.liveText = liveText;
+			} else {
+				const oldTextByNode = new Map();
+				const skipNodes = new Set();
+				const removedByParent = new Map();
+
+				for (const m of blockMuts) {
+					if (m.type === 'characterData') {
+						if (!oldTextByNode.has(m.target)) {
+							oldTextByNode.set(m.target, m.oldValue || '');
+						}
+					} else if (m.type === 'childList') {
+						if (m.addedNodes) {
+							for (let i = 0; i < m.addedNodes.length; i++) {
+								skipNodes.add(m.addedNodes[i]);
+							}
+						}
+						if (m.removedNodes && m.removedNodes.length > 0) {
+							let arr = removedByParent.get(m.target);
+							if (!arr) {
+								arr = [];
+								removedByParent.set(m.target, arr);
+							}
+							for (let i = 0; i < m.removedNodes.length; i++) {
+								arr.push(m.removedNodes[i]);
+							}
+						}
+					}
+				}
+
+				const beforeText = extractLiveTextFromNode(blockEl, {
+					oldTextByNode,
+					skipNodes,
+					removedByParent
+				});
+				const baseStats = computeTextStats(beforeText);
+
+				this._liveByElement.set(blockEl, {
+					baseStats,
+					liveStats,
+					liveText
+				});
+			}
+			updated = true;
+		}
+
+		if (fallbackMutationsByBlock.size > 0) {
+			this._scheduleFallbackStaleCleanup();
+		}
+
+		if (updated) {
+			this._scheduleStatusBarUpdate();
+		}
+	}
+
+	_reconcileFallbackOverlays(committedText) {
+		if (!this._liveByElement || this._liveByElement.size === 0) return;
+
+		if (this._liveByElement.size === 1) {
+			this._liveByElement.clear();
+			return;
+		}
+
+		const normalizedCommitted = (committedText || '').trim();
+		for (const [el, entry] of this._liveByElement.entries()) {
+			if ((el && el.isConnected === false) || entry.liveText.trim() === normalizedCommitted) {
+				this._liveByElement.delete(el);
+			}
+		}
 	}
 
 	_readSettings() {
@@ -613,7 +1196,7 @@ class Plugin extends AppPlugin {
 
 			// If highlight language changed on a block while code blocks are excluded,
 			// do a full recalc so child code lines are reclassified accurately.
-			if (!this._settings.includeCodeBlocks && ev.metaProperties) {
+			if (!this._settings.includeCodeBlocks && ev.metaProperties && !ev.hasSegments()) {
 				this._fullRecalc();
 				return;
 			}
@@ -631,9 +1214,13 @@ class Plugin extends AppPlugin {
 			const shouldCount = this._settings.includeCodeBlocks || (!isCodeBlock && !isCodeLine);
 
 			const segments = ev.getSegments();
+			const committedText =
+				shouldCount && segments
+					? extractTextFromSegments(segments, this._getSegmentResolvers())
+					: '';
 			const stats =
 				shouldCount && segments
-					? computeTextStats(extractTextFromSegments(segments, this._getSegmentResolvers()))
+					? computeTextStats(committedText)
 					: { words: 0, characters: 0, charactersNoSpaces: 0, sentences: 0 };
 
 			const nextEntry = {
@@ -662,6 +1249,8 @@ class Plugin extends AppPlugin {
 			this._totalLines += nextEntry.lines - prevEntry.lines;
 
 			this._byLineGuid.set(guid, nextEntry);
+			this._liveByGuid.delete(guid);
+			this._reconcileFallbackOverlays(committedText);
 			this._updateStatusBar();
 		});
 
@@ -684,6 +1273,8 @@ class Plugin extends AppPlugin {
 				this._recalcDirty = true;
 				return;
 			}
+			this._liveByGuid.delete(guid);
+			this._liveByElement.clear();
 			const prev = this._byLineGuid.get(guid);
 			if (prev) {
 				this._totalWords -= prev.words;
@@ -722,12 +1313,20 @@ class Plugin extends AppPlugin {
 	async _refreshFromActivePanel(forceRecalc = false) {
 		if (this._unloaded) return;
 		const panel = this.ui.getActivePanel();
+		const panelEl = panel && typeof panel.getElement === 'function' ? panel.getElement() : null;
 		const record = panel ? panel.getActiveRecord() : null;
 		const guid = record ? record.guid : null;
+
+		if (guid) {
+			this._attachPanelObserver(panelEl);
+		} else {
+			this._disconnectPanelObserver();
+		}
 
 		if (guid !== this._activeRecordGuid || forceRecalc) {
 			this._activeRecordGuid = guid;
 			this._selectionStats = null;
+			this._clearLiveOverlays();
 			await this._fullRecalc();
 		} else {
 			this._updateSelectionStats();
@@ -754,19 +1353,24 @@ class Plugin extends AppPlugin {
 		} else {
 			this._byLineGuid.clear();
 		}
+		this._clearLiveOverlays();
 
 		try {
 			const panel = this.ui.getActivePanel();
+			const panelEl = panel && typeof panel.getElement === 'function' ? panel.getElement() : null;
 			const record = panel ? panel.getActiveRecord() : null;
 			if (!record || record.guid !== this._activeRecordGuid) {
 				this._activeRecordGuid = record ? record.guid : null;
 				this._activeRecordName = record ? record.getName() || '' : '';
 				this._titleStats = computeTextStats(this._activeRecordName);
 				if (!this._activeRecordGuid) {
+					this._disconnectPanelObserver();
 					this._updateStatusBar();
 					return;
 				}
 			}
+
+			this._attachPanelObserver(panelEl);
 
 			const targetRecord = record;
 			const targetGuid = targetRecord.guid;
@@ -863,19 +1467,46 @@ class Plugin extends AppPlugin {
 		}
 	}
 
+	_scheduleStatusBarUpdate() {
+		if (this._unloaded) return;
+		if (typeof requestAnimationFrame === 'function') {
+			if (this._renderRaf != null) return;
+			this._renderRaf = requestAnimationFrame(() => {
+				this._renderRaf = null;
+				if (!this._unloaded) this._updateStatusBar();
+			});
+			return;
+		}
+		if (this._renderTimer != null) return;
+		this._renderTimer = setTimeout(() => {
+			this._renderTimer = null;
+			if (!this._unloaded) this._updateStatusBar();
+		}, 16);
+	}
+
 	_scheduleSelectionUpdate() {
 		if (this._unloaded) return;
-		if (this._selectionTimer !== null) {
+		if (typeof requestAnimationFrame === 'function') {
+			if (this._selectionRaf != null) return;
+			this._selectionRaf = requestAnimationFrame(() => {
+				this._selectionRaf = null;
+				if (this._unloaded) return;
+				if (this._updateSelectionStats()) {
+					this._updateStatusBar();
+				}
+			});
+			return;
+		}
+		if (this._selectionTimer != null) {
 			clearTimeout(this._selectionTimer);
 		}
 		this._selectionTimer = setTimeout(() => {
 			this._selectionTimer = null;
 			if (this._unloaded) return;
-			const changed = this._updateSelectionStats();
-			if (changed) {
+			if (this._updateSelectionStats()) {
 				this._updateStatusBar();
 			}
-		}, 40);
+		}, 16);
 	}
 
 	_updateSelectionStats() {
@@ -923,20 +1554,50 @@ class Plugin extends AppPlugin {
 
 	_getNoteTotals() {
 		const includeTitle = this._settings.includeTitle;
+		let liveWords = 0;
+		let liveChars = 0;
+		let liveCharsNoSpaces = 0;
+		let liveSentences = 0;
+
+		if (this._liveByGuid && this._liveByGuid.size > 0) {
+			for (const entry of this._liveByGuid.values()) {
+				liveWords += entry.liveStats.words - entry.baseStats.words;
+				liveChars += entry.liveStats.characters - entry.baseStats.characters;
+				liveCharsNoSpaces +=
+					entry.liveStats.charactersNoSpaces - entry.baseStats.charactersNoSpaces;
+				liveSentences += entry.liveStats.sentences - entry.baseStats.sentences;
+			}
+		}
+
+		if (this._liveByElement && this._liveByElement.size > 0) {
+			for (const [el, entry] of this._liveByElement.entries()) {
+				if (el && el.isConnected === false) continue;
+				liveWords += entry.liveStats.words - entry.baseStats.words;
+				liveChars += entry.liveStats.characters - entry.baseStats.characters;
+				liveCharsNoSpaces +=
+					entry.liveStats.charactersNoSpaces - entry.baseStats.charactersNoSpaces;
+				liveSentences += entry.liveStats.sentences - entry.baseStats.sentences;
+			}
+		}
+
 		return {
-			words: Math.max(0, this._totalWords + (includeTitle ? this._titleStats.words : 0)),
+			words: Math.max(
+				0,
+				this._totalWords + liveWords + (includeTitle ? this._titleStats.words : 0)
+			),
 			characters: Math.max(
 				0,
-				this._totalCharacters + (includeTitle ? this._titleStats.characters : 0)
+				this._totalCharacters + liveChars + (includeTitle ? this._titleStats.characters : 0)
 			),
 			charactersNoSpaces: Math.max(
 				0,
 				this._totalCharactersNoSpaces +
+					liveCharsNoSpaces +
 					(includeTitle ? this._titleStats.charactersNoSpaces : 0)
 			),
 			sentences: Math.max(
 				0,
-				this._totalSentences + (includeTitle ? this._titleStats.sentences : 0)
+				this._totalSentences + liveSentences + (includeTitle ? this._titleStats.sentences : 0)
 			),
 			lines: Math.max(0, this._totalLines)
 		};
@@ -1008,22 +1669,47 @@ class Plugin extends AppPlugin {
 
 		if (!this._activeRecordGuid) {
 			if (this._settings.hideWhenNoNote) {
-				this._statusBarItem.hide();
+				if (this._lastVisible !== false) {
+					this._statusBarItem.hide();
+					this._lastVisible = false;
+				}
 			} else {
-				this._statusBarItem.show();
-				this._statusBarItem.setLabel('—');
-				this._statusBarItem.setTooltip(
-					'Open a note to see word and character counts — Click for options'
-				);
+				if (this._lastVisible !== true) {
+					this._statusBarItem.show();
+					this._lastVisible = true;
+				}
+				const emptyLabel = '—';
+				const emptyTip = 'Open a note to see word and character counts — Click for options';
+				if (this._lastRenderedLabel !== emptyLabel) {
+					this._statusBarItem.setLabel(emptyLabel);
+					this._lastRenderedLabel = emptyLabel;
+				}
+				if (this._lastRenderedTooltip !== emptyTip) {
+					this._statusBarItem.setTooltip(emptyTip);
+					this._lastRenderedTooltip = emptyTip;
+				}
 			}
 			return;
 		}
 
-		this._statusBarItem.show();
+		if (this._lastVisible !== true) {
+			this._statusBarItem.show();
+			this._lastVisible = true;
+		}
+
 		const totals = this._getNoteTotals();
 		const selection = this._selectionStats;
-		this._statusBarItem.setLabel(this._formatStatusLabel(totals, selection));
-		this._statusBarItem.setTooltip(this._formatTooltip(totals, selection));
+		const label = this._formatStatusLabel(totals, selection);
+		const tooltip = this._formatTooltip(totals, selection);
+
+		if (this._lastRenderedLabel !== label) {
+			this._statusBarItem.setLabel(label);
+			this._lastRenderedLabel = label;
+		}
+		if (this._lastRenderedTooltip !== tooltip) {
+			this._statusBarItem.setTooltip(tooltip);
+			this._lastRenderedTooltip = tooltip;
+		}
 	}
 
 	_handleStatusBarClick() {

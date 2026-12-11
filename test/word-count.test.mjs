@@ -25,10 +25,33 @@ function createTestHarness(initialCustom = {}) {
 	const savedConfigs = [];
 
 	const docListeners = new Map();
-	const panelNode = { id: 'panel-root' };
-	const insideNode = { id: 'editor-text', parent: panelNode };
-	const outsideNode = { id: 'sidebar-text', parent: null };
+	const observers = [];
+	const panelNode = { id: 'panel-root', nodeType: 1, tagName: 'DIV', className: 'panel', childNodes: [] };
+	const insideNode = { id: 'editor-text', nodeType: 1, tagName: 'DIV', parentElement: panelNode, childNodes: [] };
+	const outsideNode = { id: 'sidebar-text', nodeType: 1, tagName: 'DIV', parentElement: null, childNodes: [] };
 	panelNode.contains = (node) => node === panelNode || node === insideNode;
+
+	class MockMutationObserver {
+		constructor(callback) {
+			this.callback = callback;
+			this.target = null;
+			this.disconnected = false;
+			observers.push(this);
+		}
+		observe(target, options) {
+			this.target = target;
+			this.options = options;
+			this.disconnected = false;
+		}
+		disconnect() {
+			this.disconnected = true;
+		}
+		trigger(mutations) {
+			if (!this.disconnected) {
+				this.callback(mutations, this);
+			}
+		}
+	}
 
 	let currentSelection = {
 		isCollapsed: true,
@@ -157,12 +180,24 @@ function createTestHarness(initialCustom = {}) {
 
 	const sandbox = {
 		AppPlugin: MockAppPlugin,
+		MutationObserver: MockMutationObserver,
 		setTimeout,
 		clearTimeout,
 		document: {
-			addEventListener: (name, fn) => docListeners.set(name, fn),
+			addEventListener: (name, fn) => {
+				let list = docListeners.get(name);
+				if (!list) {
+					list = [];
+					docListeners.set(name, list);
+				}
+				list.push(fn);
+			},
 			removeEventListener: (name, fn) => {
-				if (docListeners.get(name) === fn) docListeners.delete(name);
+				const list = docListeners.get(name);
+				if (!list) return;
+				const idx = list.indexOf(fn);
+				if (idx !== -1) list.splice(idx, 1);
+				if (list.length === 0) docListeners.delete(name);
 			}
 		},
 		window: {
@@ -177,6 +212,13 @@ function createTestHarness(initialCustom = {}) {
 			}
 		}
 	};
+
+	function dispatchDocEvent(name, eventObj = {}) {
+		const list = docListeners.get(name) || [];
+		for (const fn of [...list]) {
+			fn(eventObj);
+		}
+	}
 
 	vm.createContext(sandbox);
 	const exportsObj = vm.runInContext(
@@ -224,6 +266,9 @@ function createTestHarness(initialCustom = {}) {
 		savedConfigs,
 		eventListeners,
 		docListeners,
+		observers,
+		panelNode,
+		dispatchDocEvent,
 		sandbox,
 		emit,
 		setActiveRecord,
@@ -389,14 +434,14 @@ test('live incremental updates, code block exclusion, title inclusion, and clean
 
 	// Selection inside active panel
 	h.setSelection({ text: 'Hello world', collapsed: false, inside: true });
-	h.docListeners.get('selectionchange')();
-	await new Promise((r) => setTimeout(r, 70));
+	h.dispatchDocEvent('selectionchange');
+	await new Promise((r) => setTimeout(r, 40));
 	assert.equal(h.statusBarHandle.label, '2 / 7 words · 11 / 36 chars');
 
 	// Selection outside active panel should revert to full note count
 	h.setSelection({ text: 'Sidebar text', collapsed: false, inside: false });
-	h.docListeners.get('selectionchange')();
-	await new Promise((r) => setTimeout(r, 70));
+	h.dispatchDocEvent('selectionchange');
+	await new Promise((r) => setTimeout(r, 40));
 	assert.equal(h.statusBarHandle.label, '7 words · 36 characters');
 
 	// Click status bar opens dropdown; clicking "Show Detailed Statistics" opens HTML-escaped toaster
@@ -502,4 +547,128 @@ test('onUnload is safe when called before onLoad or multiple times', () => {
 	const plugin = new h.Plugin();
 	assert.doesNotThrow(() => plugin.onUnload());
 	assert.doesNotThrow(() => plugin.onUnload());
+});
+
+test('instant live DOM updates while typing (GUID and fallback paths) and seamless reconciliation', async () => {
+	const h = createTestHarness();
+	const rec = h.createRecord({
+		guid: 'rec-live',
+		name: 'Live Typing',
+		items: [
+			{
+				guid: 'line-guid-1',
+				type: 'text',
+				parent_guid: null,
+				segments: [{ type: 'text', text: 'Hello' }]
+			},
+			{
+				guid: 'line-guid-2',
+				type: 'text',
+				parent_guid: null,
+				segments: [{ type: 'text', text: 'Alpha' }]
+			}
+		]
+	});
+
+	h.setActiveRecord(rec);
+	const plugin = new h.Plugin();
+	plugin.onLoad();
+	await new Promise((r) => setTimeout(r, 10));
+
+	assert.equal(h.statusBarHandle.label, '2 words · 10 characters');
+	assert.equal(h.observers.length, 1);
+	const observer = h.observers[0];
+
+	// 1. GUID-matched line element updates immediately on keystroke before lineitem.updated arrives
+	const textNode1 = { nodeType: 3, nodeValue: 'Hello world\u200B' };
+	const caretNode = {
+		nodeType: 1,
+		tagName: 'DIV',
+		className: 'listview-caret-self',
+		childNodes: [{ nodeType: 3, nodeValue: '60 wpm' }]
+	};
+	const lineEl1 = {
+		nodeType: 1,
+		tagName: 'DIV',
+		className: 'listview-line',
+		parentElement: h.panelNode,
+		isConnected: true,
+		getAttribute: (a) => (a === 'data-guid' ? 'line-guid-1' : null),
+		childNodes: [textNode1, caretNode]
+	};
+	textNode1.parentElement = lineEl1;
+	caretNode.parentElement = lineEl1;
+
+	// Mutation WITHOUT a typing event should be ignored
+	observer.trigger([{ type: 'characterData', target: textNode1, oldValue: 'Hello' }]);
+	await new Promise((r) => setTimeout(r, 30));
+	assert.equal(h.statusBarHandle.label, '2 words · 10 characters');
+
+	// Now simulate typing a character (keydown arms the live window)
+	h.dispatchDocEvent('keydown', { key: 'd' });
+	observer.trigger([{ type: 'characterData', target: textNode1, oldValue: 'Hello' }]);
+	await new Promise((r) => setTimeout(r, 30));
+	// "Hello world" (2 words, 11 chars, zero-width stripped, caret text ignored) + "Alpha" (1 word, 5 chars) = 3 words, 16 chars
+	assert.equal(h.statusBarHandle.label, '3 words · 16 characters');
+
+	// Caret-only mutation should NOT alter counts
+	observer.trigger([
+		{
+			type: 'childList',
+			target: lineEl1,
+			addedNodes: [caretNode],
+			removedNodes: []
+		}
+	]);
+	await new Promise((r) => setTimeout(r, 30));
+	assert.equal(h.statusBarHandle.label, '3 words · 16 characters');
+
+	// Authoritative lineitem.updated arrives later -> seamless handoff with zero jump
+	h.emit('lineitem.updated', {
+		recordGuid: 'rec-live',
+		lineItemGuid: 'line-guid-1',
+		hasSegments: () => true,
+		getSegments: () => [{ type: 'text', text: 'Hello world' }]
+	});
+	assert.equal(h.statusBarHandle.label, '3 words · 16 characters');
+
+	// 2. Fallback path (no data-guid attribute on DOM element)
+	const textNode2 = { nodeType: 3, nodeValue: 'Alpha beta' };
+	const lineEl2 = {
+		nodeType: 1,
+		tagName: 'DIV',
+		className: 'editor-line',
+		parentElement: h.panelNode,
+		isConnected: true,
+		getAttribute: () => null,
+		childNodes: [textNode2]
+	};
+	textNode2.parentElement = lineEl2;
+
+	h.dispatchDocEvent('input');
+	observer.trigger([{ type: 'characterData', target: textNode2, oldValue: 'Alpha' }]);
+	await new Promise((r) => setTimeout(r, 30));
+	// +1 word, +5 chars => 4 words, 21 chars immediately
+	assert.equal(h.statusBarHandle.label, '4 words · 21 characters');
+
+	// Second keystroke on same fallback block before commit
+	textNode2.nodeValue = 'Alpha beta!';
+	h.dispatchDocEvent('input');
+	observer.trigger([{ type: 'characterData', target: textNode2, oldValue: 'Alpha beta' }]);
+	await new Promise((r) => setTimeout(r, 30));
+	assert.equal(h.statusBarHandle.label, '4 words · 22 characters');
+
+	// Commit arrives -> reconciles cleanly with zero drift
+	h.emit('lineitem.updated', {
+		recordGuid: 'rec-live',
+		lineItemGuid: 'line-guid-2',
+		hasSegments: () => true,
+		getSegments: () => [{ type: 'text', text: 'Alpha beta!' }]
+	});
+	assert.equal(h.statusBarHandle.label, '4 words · 22 characters');
+
+	// Unload disconnects observer and removes all document listeners
+	plugin.onUnload();
+	assert.equal(observer.disconnected, true);
+	assert.equal(h.docListeners.size, 0);
 });
