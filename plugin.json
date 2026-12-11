@@ -1,0 +1,17 @@
+{
+  "ver": 1,
+  "name": "Word Count",
+  "icon": "abc",
+  "description": "Displays live word and character counts for the current note (and text selection) in the bottom status bar.",
+  "custom": {
+    "displayMode": "words_chars",
+    "countSelection": true,
+    "excludeSpaces": false,
+    "includeTitle": false,
+    "includeCodeBlocks": true,
+    "hideWhenNoNote": false,
+    "wordsPerMinute": 225,
+    "wordsPerPage": 300,
+    "numberLocale": ""
+  }
+}

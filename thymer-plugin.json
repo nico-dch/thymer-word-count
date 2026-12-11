@@ -1,0 +1,13 @@
+{
+  "id": "nico-dch.thymer-word-count",
+  "name": "Word Count",
+  "author": "nico-dch",
+  "version": "1.0.0",
+  "type": "global",
+  "description": "Displays live word and character counts for the active note (and current text selection) in the bottom status bar. Inspired by Obsidian's Better Word Count.",
+  "homepage": "https://github.com/nico-dch/thymer-word-count",
+  "files": {
+    "config": "plugin.json",
+    "js": "plugin.js"
+  }
+}
