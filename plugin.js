@@ -303,6 +303,38 @@ function normalizeSettings(rawCustom) {
 }
 
 class Plugin extends AppPlugin {
+	_unloaded = false;
+	_eventIds = [];
+	_commands = [];
+	_statusBarItem = null;
+	_activeDropdown = null;
+	_activeToaster = null;
+	_selectionTimer = null;
+	_onSelectionChange = null;
+
+	_activeRecordGuid = null;
+	_activeRecordName = '';
+	_titleStats = { words: 0, characters: 0, charactersNoSpaces: 0, sentences: 0 };
+
+	_totalWords = 0;
+	_totalCharacters = 0;
+	_totalCharactersNoSpaces = 0;
+	_totalSentences = 0;
+	_totalLines = 0;
+
+	/** @type {Map<string, { words: number, characters: number, charactersNoSpaces: number, sentences: number, lines: number, isCodeBlock: boolean, isCodeLine: boolean }>} */
+	_byLineGuid = new Map();
+	_recalcInProgress = false;
+	_recalcDirty = false;
+
+	/** @type {{ words: number, characters: number, charactersNoSpaces: number, sentences: number } | null} */
+	_selectionStats = null;
+
+	/** @type {Map<string, string>} */
+	_userNameCache = new Map();
+
+	_settings = normalizeSettings(null);
+
 	onLoad() {
 		this._unloaded = false;
 		this._eventIds = [];
@@ -322,15 +354,11 @@ class Plugin extends AppPlugin {
 		this._totalSentences = 0;
 		this._totalLines = 0;
 
-		/** @type {Map<string, { words: number, characters: number, charactersNoSpaces: number, sentences: number, lines: number, isCodeBlock: boolean, isCodeLine: boolean }>} */
 		this._byLineGuid = new Map();
 		this._recalcInProgress = false;
 		this._recalcDirty = false;
 
-		/** @type {{ words: number, characters: number, charactersNoSpaces: number, sentences: number } | null} */
 		this._selectionStats = null;
-
-		/** @type {Map<string, string>} */
 		this._userNameCache = new Map();
 
 		this._settings = this._readSettings();
@@ -401,7 +429,7 @@ class Plugin extends AppPlugin {
 	onUnload() {
 		this._unloaded = true;
 
-		if (this._selectionTimer !== null) {
+		if (this._selectionTimer != null) {
 			clearTimeout(this._selectionTimer);
 			this._selectionTimer = null;
 		}
@@ -415,7 +443,7 @@ class Plugin extends AppPlugin {
 			this._onSelectionChange = null;
 		}
 
-		if (this._eventIds) {
+		if (Array.isArray(this._eventIds) && this.events && typeof this.events.off === 'function') {
 			for (const id of this._eventIds) {
 				this.events.off(id);
 			}
@@ -440,20 +468,28 @@ class Plugin extends AppPlugin {
 			this._activeToaster = null;
 		}
 
-		if (this._commands) {
+		if (Array.isArray(this._commands)) {
 			for (const cmd of this._commands) {
-				cmd.remove();
+				if (cmd && typeof cmd.remove === 'function') {
+					cmd.remove();
+				}
 			}
 			this._commands = [];
 		}
 
 		if (this._statusBarItem) {
-			this._statusBarItem.remove();
+			if (typeof this._statusBarItem.remove === 'function') {
+				this._statusBarItem.remove();
+			}
 			this._statusBarItem = null;
 		}
 
-		this._byLineGuid.clear();
-		this._userNameCache.clear();
+		if (this._byLineGuid) {
+			this._byLineGuid.clear();
+		}
+		if (this._userNameCache) {
+			this._userNameCache.clear();
+		}
 		this._selectionStats = null;
 	}
 
@@ -467,7 +503,11 @@ class Plugin extends AppPlugin {
 	}
 
 	_rebuildUserCache() {
-		this._userNameCache.clear();
+		if (!this._userNameCache) {
+			this._userNameCache = new Map();
+		} else {
+			this._userNameCache.clear();
+		}
 		try {
 			const users = this.data.getActiveUsers();
 			if (Array.isArray(users)) {
@@ -709,7 +749,11 @@ class Plugin extends AppPlugin {
 		this._totalCharactersNoSpaces = 0;
 		this._totalSentences = 0;
 		this._totalLines = 0;
-		this._byLineGuid.clear();
+		if (!this._byLineGuid) {
+			this._byLineGuid = new Map();
+		} else {
+			this._byLineGuid.clear();
+		}
 
 		try {
 			const panel = this.ui.getActivePanel();

@@ -1,6 +1,6 @@
 {
   "name": "thymer-word-count",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Live word and character counter in the Thymer bottom status bar, inspired by Obsidian's Better Word Count.",
   "private": true,
   "scripts": {

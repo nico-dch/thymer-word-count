@@ -496,3 +496,10 @@ test('display modes, excludeSpaces, hideWhenNoNote, HTML escaping, and Copy Stat
 
 	plugin.onUnload();
 });
+
+test('onUnload is safe when called before onLoad or multiple times', () => {
+	const h = createTestHarness();
+	const plugin = new h.Plugin();
+	assert.doesNotThrow(() => plugin.onUnload());
+	assert.doesNotThrow(() => plugin.onUnload());
+});
