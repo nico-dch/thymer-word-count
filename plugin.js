@@ -1,13 +1,14 @@
 /**
  * Thymer Word Count Plugin
  *
- * Displays live word and character counts for the active note (and current text
+ * Displays real-time word and character counts for the active note (and current text
  * selection) in the bottom status bar. Inspired by Obsidian's Better Word Count.
  *
  * - Multilingual word counting (Latin, accented scripts, Cyrillic, Greek,
  *   Arabic, Hebrew, Korean Hangul, Chinese Hanzi, Japanese Hiragana/Katakana/Kanji)
- * - Instant (~16ms / next-frame) live DOM delta overlay while typing, seamlessly
- *   reconciling with Thymer's authoritative incremental line-item events
+ * - Real-time per-character updates (0ms synchronous DOM mutation overlay + 8ms
+ *   optimistic keystroke fallback), seamlessly reconciling with Thymer's
+ *   authoritative incremental line-item events
  * - Live text selection counting inside the active note panel
  * - Clickable status bar menu to switch display modes, toggle options, and view
  *   detailed note statistics (words, characters, sentences, lines, reading time, pages)
@@ -52,6 +53,7 @@ const SKIP_LINE_TYPES = new Set([
 const CJK_CHAR_CLASS =
 	'[\\u3041-\\u3096\\u309D-\\u309F\\u30A1-\\u30FA\\u30FC-\\u30FF\\u3400-\\u4DBF\\u4E00-\\u9FFF\\uF900-\\uFAFF\\uFF66-\\uFF9F]';
 
+const CJK_SINGLE_REGEX = new RegExp(`^${CJK_CHAR_CLASS}$`);
 const NON_CJK_WORD_CHAR = `(?:(?!${CJK_CHAR_CLASS})[\\p{L}\\p{N}])`;
 
 const WORD_REGEX = new RegExp(
@@ -76,8 +78,6 @@ const IGNORED_TAGS = new Set([
 	'BUTTON',
 	'SELECT',
 	'OPTION',
-	'INPUT',
-	'TEXTAREA',
 	'HEAD',
 	'META'
 ]);
@@ -100,8 +100,15 @@ const BLOCK_TAGS = new Set([
 	'SECTION'
 ]);
 
-const IGNORED_CLASS_REGEX =
-	/(?:^|\s|[-_])(?:caret|cursor|tooltip|spinner|placeholder|dropdown|toaster|statusbar|backlink|backlinks|properties)(?:$|\s|[-_])/i;
+// Laser-focused skip matchers so editor classes like "cursor-text" or "multi-line" are never skipped.
+const SKIP_TOKEN_CLASS_REGEX =
+	/(?:^|\s)(?:listview-caret-self|text-caret-usertag|ti|ti-[a-z0-9-]+)(?=\s|$)/;
+
+const SKIP_OVERLAY_CLASS_REGEX =
+	/(?:^|\s|[-_])(?:tooltip|spinner|dropdown|toaster|statusbar|backlink|backlinks)(?:$|\s|[-_])/i;
+
+const NON_EDITOR_CONTAINER_CLASS_REGEX =
+	/(?:^|\s|[-_])(?:cmdpal|command-palette|modal|dialog|dropdown|toaster|statusbar|sidebar)(?:$|\s|[-_])/i;
 
 const NON_EDIT_KEYS = new Set([
 	'ArrowUp',
@@ -136,8 +143,10 @@ const NON_EDIT_KEYS = new Set([
 	'F12'
 ]);
 
-const LIVE_INPUT_WINDOW_MS = 300;
-const FALLBACK_STALE_MS = 1800;
+const LIVE_INPUT_WINDOW_MS = 350;
+const OPTIMISTIC_FALLBACK_DELAY_MS = 8;
+const FALLBACK_STALE_MS = 2000;
+const TOOLTIP_IDLE_DELAY_MS = 180;
 
 /** @type {Map<string, Intl.NumberFormat | null>} */
 const NUMBER_FORMATTER_CACHE = new Map();
@@ -315,12 +324,8 @@ function isSkippedElement(el) {
 	}
 	const cls = typeof el.className === 'string' ? el.className : '';
 	if (cls) {
-		if (cls === 'ti' || cls.includes(' ti ') || cls.startsWith('ti ') || cls.includes('ti-')) {
-			return true;
-		}
-		if (IGNORED_CLASS_REGEX.test(cls)) {
-			return true;
-		}
+		if (SKIP_TOKEN_CLASS_REGEX.test(cls)) return true;
+		if (SKIP_OVERLAY_CLASS_REGEX.test(cls)) return true;
 	}
 	return false;
 }
@@ -335,6 +340,33 @@ function isInsideIgnoredArea(node, rootEl) {
 	let cur = node && node.nodeType === 1 ? node : node && node.parentElement;
 	while (cur && cur !== rootEl) {
 		if (isSkippedElement(cur)) return true;
+		cur = cur.parentElement;
+	}
+	return false;
+}
+
+/**
+ * Determine whether keyboard focus is currently in a non-note UI input
+ * (such as command palette, dialog, search box, or sidebar).
+ * @param {any} target
+ * @returns {boolean}
+ */
+function isNonEditorTarget(target) {
+	if (!target || target.nodeType !== 1) return false;
+	const tag = target.tagName;
+	if (tag === 'INPUT' || tag === 'SELECT') return true;
+	let cur = target;
+	while (cur && cur.nodeType === 1) {
+		if (typeof cur.getAttribute === 'function') {
+			const role = cur.getAttribute('role');
+			if (role === 'dialog' || role === 'menu' || role === 'listbox' || role === 'combobox') {
+				return true;
+			}
+		}
+		const cls = typeof cur.className === 'string' ? cur.className : '';
+		if (cls && NON_EDITOR_CONTAINER_CLASS_REGEX.test(cls)) {
+			return true;
+		}
 		cur = cur.parentElement;
 	}
 	return false;
@@ -542,15 +574,19 @@ class Plugin extends AppPlugin {
 	_activeToaster = null;
 	_selectionTimer = null;
 	_selectionRaf = null;
-	_renderRaf = null;
-	_renderTimer = null;
+	_tooltipTimer = null;
 	_fallbackStaleTimer = null;
+	_optimisticTimers = new Set();
+
 	_onSelectionChange = null;
 	_onKeyDown = null;
 	_onEditInput = null;
+	_eventTarget = null;
 	_panelObserver = null;
 	_observedPanelEl = null;
 	_lastEditInputAt = 0;
+	_inputSeq = 0;
+	_domHandledSeq = 0;
 
 	_activeRecordGuid = null;
 	_activeRecordName = '';
@@ -567,11 +603,16 @@ class Plugin extends AppPlugin {
 	_recalcInProgress = false;
 	_recalcDirty = false;
 
-	/** @type {Map<string, { baseStats: { words: number, characters: number, charactersNoSpaces: number, sentences: number }, liveStats: { words: number, characters: number, charactersNoSpaces: number, sentences: number }, liveText: string }>} */
-	_liveByGuid = new Map();
-
-	/** @type {Map<any, { baseStats: { words: number, characters: number, charactersNoSpaces: number, sentences: number }, liveStats: { words: number, characters: number, charactersNoSpaces: number, sentences: number }, liveText: string }>} */
+	/** @type {Map<any, { guid: string | null, baseStats: { words: number, characters: number, charactersNoSpaces: number, sentences: number }, liveStats: { words: number, characters: number, charactersNoSpaces: number, sentences: number }, liveText: string }>} */
 	_liveByElement = new Map();
+
+	// Optimistic per-keystroke delta used only when an edit keystroke does not trigger
+	// an observed DOM mutation within OPTIMISTIC_FALLBACK_DELAY_MS.
+	_optimisticDelta = { words: 0, characters: 0, charactersNoSpaces: 0 };
+	/** @type {{ wordsDelta: number, charsDelta: number, charsNoSpacesDelta: number, wasInWord: boolean }[]} */
+	_optimisticStack = [];
+	_optimisticInWord = false;
+	_lastKeydownOptimistic = null;
 
 	/** @type {{ words: number, characters: number, charactersNoSpaces: number, sentences: number } | null} */
 	_selectionStats = null;
@@ -593,12 +634,14 @@ class Plugin extends AppPlugin {
 		this._activeToaster = null;
 		this._selectionTimer = null;
 		this._selectionRaf = null;
-		this._renderRaf = null;
-		this._renderTimer = null;
+		this._tooltipTimer = null;
 		this._fallbackStaleTimer = null;
+		this._optimisticTimers = new Set();
 		this._panelObserver = null;
 		this._observedPanelEl = null;
 		this._lastEditInputAt = 0;
+		this._inputSeq = 0;
+		this._domHandledSeq = 0;
 
 		this._activeRecordGuid = null;
 		this._activeRecordName = '';
@@ -611,8 +654,8 @@ class Plugin extends AppPlugin {
 		this._totalLines = 0;
 
 		this._byLineGuid = new Map();
-		this._liveByGuid = new Map();
 		this._liveByElement = new Map();
+		this._resetOptimisticState();
 		this._recalcInProgress = false;
 		this._recalcDirty = false;
 
@@ -694,19 +737,15 @@ class Plugin extends AppPlugin {
 			cancelAnimationFrame(this._selectionRaf);
 			this._selectionRaf = null;
 		}
-		if (this._renderRaf != null && typeof cancelAnimationFrame === 'function') {
-			cancelAnimationFrame(this._renderRaf);
-			this._renderRaf = null;
-		}
-		if (this._renderTimer != null) {
-			clearTimeout(this._renderTimer);
-			this._renderTimer = null;
+		if (this._tooltipTimer != null) {
+			clearTimeout(this._tooltipTimer);
+			this._tooltipTimer = null;
 		}
 		if (this._fallbackStaleTimer != null) {
 			clearTimeout(this._fallbackStaleTimer);
 			this._fallbackStaleTimer = null;
 		}
-
+		this._clearOptimisticTimers();
 		this._disconnectPanelObserver();
 		this._teardownDomListeners();
 
@@ -752,67 +791,287 @@ class Plugin extends AppPlugin {
 		}
 
 		if (this._byLineGuid) this._byLineGuid.clear();
-		if (this._liveByGuid) this._liveByGuid.clear();
 		if (this._liveByElement) this._liveByElement.clear();
 		if (this._userNameCache) this._userNameCache.clear();
+		this._resetOptimisticState();
 		this._selectionStats = null;
 	}
 
-	_setupDomListeners() {
-		if (typeof document === 'undefined' || !document.addEventListener) return;
+	_clearOptimisticTimers() {
+		if (!this._optimisticTimers) return;
+		for (const id of this._optimisticTimers) {
+			clearTimeout(id);
+		}
+		this._optimisticTimers.clear();
+	}
 
-		this._onSelectionChange = () => this._scheduleSelectionUpdate();
-		document.addEventListener('selectionchange', this._onSelectionChange);
+	_resetOptimisticState() {
+		this._clearOptimisticTimers();
+		this._optimisticDelta = { words: 0, characters: 0, charactersNoSpaces: 0 };
+		this._optimisticStack = [];
+		this._optimisticInWord = false;
+		this._lastKeydownOptimistic = null;
+	}
+
+	_clearLiveOverlays() {
+		if (this._liveByElement) this._liveByElement.clear();
+		this._resetOptimisticState();
+		if (this._fallbackStaleTimer != null) {
+			clearTimeout(this._fallbackStaleTimer);
+			this._fallbackStaleTimer = null;
+		}
+	}
+
+	_ensureObserverAttached() {
+		const panel = this.ui.getActivePanel();
+		const panelEl = panel && typeof panel.getElement === 'function' ? panel.getElement() : null;
+		const fallbackRoot =
+			panelEl || (typeof document !== 'undefined' && document.body ? document.body : null);
+		if (fallbackRoot && (this._observedPanelEl !== fallbackRoot || !this._panelObserver)) {
+			this._attachPanelObserver(fallbackRoot);
+		}
+	}
+
+	_setupDomListeners() {
+		const doc = typeof document !== 'undefined' ? document : null;
+		const win = typeof window !== 'undefined' ? window : null;
+		const target =
+			win && typeof win.addEventListener === 'function'
+				? win
+				: doc && typeof doc.addEventListener === 'function'
+					? doc
+					: null;
+		this._eventTarget = target;
+
+		if (doc && typeof doc.addEventListener === 'function') {
+			this._onSelectionChange = () => this._scheduleSelectionUpdate();
+			doc.addEventListener('selectionchange', this._onSelectionChange);
+		}
+
+		if (!target) return;
 
 		this._onKeyDown = (e) => {
-			if (!e || !this._activeRecordGuid) return;
+			if (this._unloaded || !e || !this._activeRecordGuid) return;
 			const key = e.key;
-			if (!key || NON_EDIT_KEYS.has(key)) return;
-			if (e.ctrlKey || e.metaKey) {
+			if (!key || NON_EDIT_KEYS.has(key)) {
+				// Caret navigation resets optimistic word-boundary guess
+				if (
+					key === 'ArrowLeft' ||
+					key === 'ArrowRight' ||
+					key === 'ArrowUp' ||
+					key === 'ArrowDown' ||
+					key === 'Home' ||
+					key === 'End'
+				) {
+					this._optimisticInWord = false;
+				}
+				return;
+			}
+			if (e.ctrlKey || e.metaKey || e.altKey) {
 				const lower = key.toLowerCase();
-				if (lower !== 'v' && lower !== 'x' && lower !== 'z' && lower !== 'y') {
+				if (
+					lower !== 'v' &&
+					lower !== 'x' &&
+					lower !== 'z' &&
+					lower !== 'y' &&
+					key !== 'Backspace' &&
+					key !== 'Delete'
+				) {
 					return;
 				}
 			}
+
+			this._ensureObserverAttached();
 			this._lastEditInputAt = Date.now();
+			const seq = ++this._inputSeq;
+
+			// Schedule an 8ms optimistic fallback ONLY if no DOM mutation handles this keystroke
+			const activeTarget =
+				e.target || (typeof document !== 'undefined' ? document.activeElement : null);
+			if (
+				!this._activeDropdown &&
+				!isNonEditorTarget(activeTarget) &&
+				!e.ctrlKey &&
+				!e.metaKey &&
+				!e.altKey
+			) {
+				if (key.length === 1 || key === 'Backspace' || key === 'Enter') {
+					this._lastKeydownOptimistic = { key, time: Date.now() };
+					this._scheduleOptimisticKeystroke(seq, key);
+				}
+			}
 		};
-		this._onEditInput = () => {
-			if (!this._activeRecordGuid) return;
-			this._lastEditInputAt = Date.now();
+
+		this._onEditInput = (e) => {
+			if (this._unloaded || !this._activeRecordGuid) return;
+			this._ensureObserverAttached();
+			const now = Date.now();
+			this._lastEditInputAt = now;
+			const seq = ++this._inputSeq;
+
+			if (
+				e &&
+				e.type === 'beforeinput' &&
+				!this._activeDropdown &&
+				!isNonEditorTarget(e.target)
+			) {
+				const recentKd =
+					this._lastKeydownOptimistic && now - this._lastKeydownOptimistic.time < 30
+						? this._lastKeydownOptimistic.key
+						: null;
+				if (e.inputType === 'insertText' && typeof e.data === 'string' && e.data.length > 0) {
+					if (recentKd !== e.data) {
+						this._scheduleOptimisticText(seq, e.data);
+					}
+				} else if (e.inputType === 'deleteContentBackward') {
+					if (recentKd !== 'Backspace') {
+						this._scheduleOptimisticKeystroke(seq, 'Backspace');
+					}
+				}
+			}
 		};
 
 		const opts = { capture: true, passive: true };
-		document.addEventListener('keydown', this._onKeyDown, opts);
-		document.addEventListener('beforeinput', this._onEditInput, opts);
-		document.addEventListener('input', this._onEditInput, opts);
-		document.addEventListener('paste', this._onEditInput, opts);
-		document.addEventListener('cut', this._onEditInput, opts);
-		document.addEventListener('compositionupdate', this._onEditInput, opts);
-		document.addEventListener('compositionend', this._onEditInput, opts);
+		target.addEventListener('keydown', this._onKeyDown, opts);
+		target.addEventListener('beforeinput', this._onEditInput, opts);
+		target.addEventListener('input', this._onEditInput, opts);
+		target.addEventListener('paste', this._onEditInput, opts);
+		target.addEventListener('cut', this._onEditInput, opts);
+		target.addEventListener('compositionstart', this._onEditInput, opts);
+		target.addEventListener('compositionupdate', this._onEditInput, opts);
+		target.addEventListener('compositionend', this._onEditInput, opts);
 	}
 
 	_teardownDomListeners() {
-		if (typeof document === 'undefined' || !document.removeEventListener) return;
-
-		if (this._onSelectionChange) {
-			document.removeEventListener('selectionchange', this._onSelectionChange);
+		const doc = typeof document !== 'undefined' ? document : null;
+		if (this._onSelectionChange && doc && typeof doc.removeEventListener === 'function') {
+			doc.removeEventListener('selectionchange', this._onSelectionChange);
 			this._onSelectionChange = null;
 		}
 
+		const target = this._eventTarget;
+		this._eventTarget = null;
+		if (!target || typeof target.removeEventListener !== 'function') return;
+
 		const opts = { capture: true, passive: true };
 		if (this._onKeyDown) {
-			document.removeEventListener('keydown', this._onKeyDown, opts);
+			target.removeEventListener('keydown', this._onKeyDown, opts);
 			this._onKeyDown = null;
 		}
 		if (this._onEditInput) {
-			document.removeEventListener('beforeinput', this._onEditInput, opts);
-			document.removeEventListener('input', this._onEditInput, opts);
-			document.removeEventListener('paste', this._onEditInput, opts);
-			document.removeEventListener('cut', this._onEditInput, opts);
-			document.removeEventListener('compositionupdate', this._onEditInput, opts);
-			document.removeEventListener('compositionend', this._onEditInput, opts);
+			target.removeEventListener('beforeinput', this._onEditInput, opts);
+			target.removeEventListener('input', this._onEditInput, opts);
+			target.removeEventListener('paste', this._onEditInput, opts);
+			target.removeEventListener('cut', this._onEditInput, opts);
+			target.removeEventListener('compositionstart', this._onEditInput, opts);
+			target.removeEventListener('compositionupdate', this._onEditInput, opts);
+			target.removeEventListener('compositionend', this._onEditInput, opts);
 			this._onEditInput = null;
 		}
+	}
+
+	_scheduleOptimisticKeystroke(seq, key) {
+		const timerId = setTimeout(() => {
+			this._optimisticTimers.delete(timerId);
+			if (this._unloaded || !this._activeRecordGuid || this._recalcInProgress) return;
+			if (this._domHandledSeq >= seq) return;
+			this._applyOptimisticKey(key);
+		}, OPTIMISTIC_FALLBACK_DELAY_MS);
+		this._optimisticTimers.add(timerId);
+	}
+
+	_scheduleOptimisticText(seq, text) {
+		const timerId = setTimeout(() => {
+			this._optimisticTimers.delete(timerId);
+			if (this._unloaded || !this._activeRecordGuid || this._recalcInProgress) return;
+			if (this._domHandledSeq >= seq) return;
+			for (const ch of text) {
+				this._applyOptimisticKey(ch);
+			}
+		}, OPTIMISTIC_FALLBACK_DELAY_MS);
+		this._optimisticTimers.add(timerId);
+	}
+
+	_applyOptimisticKey(key) {
+		if (key === 'Enter') {
+			this._optimisticInWord = false;
+			return;
+		}
+		if (key === 'Backspace') {
+			if (this._optimisticStack.length > 0) {
+				const last = this._optimisticStack.pop();
+				this._optimisticDelta.words -= last.wordsDelta;
+				this._optimisticDelta.characters -= last.charsDelta;
+				this._optimisticDelta.charactersNoSpaces -= last.charsNoSpacesDelta;
+				this._optimisticInWord = last.wasInWord;
+			} else {
+				this._optimisticDelta.characters -= 1;
+				this._optimisticDelta.charactersNoSpaces -= 1;
+			}
+			this._scheduleFallbackStaleCleanup();
+			this._updateStatusBar(true);
+			return;
+		}
+
+		if (this._optimisticStack.length === 0) {
+			try {
+				const sel =
+					typeof window !== 'undefined' && typeof window.getSelection === 'function'
+						? window.getSelection()
+						: null;
+				if (
+					sel &&
+					sel.isCollapsed &&
+					sel.anchorNode &&
+					sel.anchorNode.nodeType === 3 &&
+					typeof sel.anchorOffset === 'number' &&
+					sel.anchorOffset > 0 &&
+					typeof sel.anchorNode.nodeValue === 'string'
+				) {
+					const prevCh = sel.anchorNode.nodeValue[sel.anchorOffset - 1];
+					if (prevCh && !CJK_SINGLE_REGEX.test(prevCh) && HAS_ALNUM_REGEX.test(prevCh)) {
+						this._optimisticInWord = true;
+					}
+				}
+			} catch {
+				// Ignore selection read errors
+			}
+		}
+
+		const wasInWord = this._optimisticInWord;
+		const isSpace = /\s/.test(key);
+		const isCjk = CJK_SINGLE_REGEX.test(key);
+		const isWordChar = !isSpace && !isCjk && HAS_ALNUM_REGEX.test(key);
+		const isJoiner = key === "'" || key === '’' || key === '-';
+
+		let wordsDelta = 0;
+		if (isCjk) {
+			wordsDelta = 1;
+			this._optimisticInWord = false;
+		} else if (isWordChar) {
+			if (!wasInWord) {
+				wordsDelta = 1;
+			}
+			this._optimisticInWord = true;
+		} else if (isJoiner && wasInWord) {
+			this._optimisticInWord = true;
+		} else {
+			this._optimisticInWord = false;
+		}
+
+		const charsDelta = 1;
+		const charsNoSpacesDelta = isSpace ? 0 : 1;
+
+		this._optimisticDelta.words += wordsDelta;
+		this._optimisticDelta.characters += charsDelta;
+		this._optimisticDelta.charactersNoSpaces += charsNoSpacesDelta;
+		this._optimisticStack.push({ wordsDelta, charsDelta, charsNoSpacesDelta, wasInWord });
+		if (this._optimisticStack.length > 128) {
+			this._optimisticStack.shift();
+		}
+
+		this._scheduleFallbackStaleCleanup();
+		this._updateStatusBar(true);
 	}
 
 	_attachPanelObserver(panelEl) {
@@ -835,6 +1094,14 @@ class Plugin extends AppPlugin {
 				childList: true,
 				subtree: true
 			});
+			if (panelEl.shadowRoot) {
+				this._panelObserver.observe(panelEl.shadowRoot, {
+					characterData: true,
+					characterDataOldValue: true,
+					childList: true,
+					subtree: true
+				});
+			}
 		} catch {
 			this._disconnectPanelObserver();
 		}
@@ -852,15 +1119,6 @@ class Plugin extends AppPlugin {
 		this._observedPanelEl = null;
 	}
 
-	_clearLiveOverlays() {
-		if (this._liveByGuid) this._liveByGuid.clear();
-		if (this._liveByElement) this._liveByElement.clear();
-		if (this._fallbackStaleTimer != null) {
-			clearTimeout(this._fallbackStaleTimer);
-			this._fallbackStaleTimer = null;
-		}
-	}
-
 	_scheduleFallbackStaleCleanup() {
 		if (this._fallbackStaleTimer != null) {
 			clearTimeout(this._fallbackStaleTimer);
@@ -868,16 +1126,22 @@ class Plugin extends AppPlugin {
 		this._fallbackStaleTimer = setTimeout(() => {
 			this._fallbackStaleTimer = null;
 			if (this._unloaded) return;
-			if (this._liveByElement && this._liveByElement.size > 0) {
-				this._liveByElement.clear();
-				this._scheduleStatusBarUpdate();
+			const hadLive =
+				(this._liveByElement && this._liveByElement.size > 0) ||
+				this._optimisticDelta.words !== 0 ||
+				this._optimisticDelta.characters !== 0 ||
+				this._optimisticDelta.charactersNoSpaces !== 0;
+			if (hadLive) {
+				if (this._liveByElement) this._liveByElement.clear();
+				this._resetOptimisticState();
+				this._updateStatusBar();
 			}
 		}, FALLBACK_STALE_MS);
 	}
 
 	/**
-	 * Process live DOM mutations inside the active panel right after user editing input
-	 * so the word and character counts refresh on the very next animation frame.
+	 * Process live DOM mutations inside the active panel synchronously (0ms latency)
+	 * so character and word counts update in the exact same paint frame as typing.
 	 * @param {MutationRecord[]} mutations
 	 */
 	_handlePanelMutations(mutations) {
@@ -887,9 +1151,8 @@ class Plugin extends AppPlugin {
 		const panelEl = this._observedPanelEl;
 		if (!panelEl) return;
 
-		let updated = false;
-		/** @type {Map<any, MutationRecord[]>} */
-		const fallbackMutationsByBlock = new Map();
+		/** @type {Map<any, { guid: string | null, muts: MutationRecord[] }>} */
+		const mutationsByBlock = new Map();
 
 		for (const m of mutations) {
 			if (!m || !m.target) continue;
@@ -921,25 +1184,24 @@ class Plugin extends AppPlugin {
 
 			if (isInsideIgnoredArea(m.target, panelEl)) continue;
 
-			// Path 1: Try matching an ancestor DOM element to a known line-item GUID
+			// Walk up to find the innermost line block element AND any enclosing known line GUID
 			let cur = m.target.nodeType === 1 ? m.target : m.target.parentElement;
 			let matchedGuid = null;
-			let matchedEl = null;
 			let blockEl = null;
+			let inCode = false;
 
 			while (cur && cur !== panelEl) {
 				if (isSkippedElement(cur)) {
-					matchedGuid = null;
-					matchedEl = null;
 					blockEl = null;
+					matchedGuid = null;
 					break;
+				}
+				if (cur.tagName === 'PRE' || cur.tagName === 'CODE') {
+					inCode = true;
 				}
 				if (!matchedGuid) {
 					const guid = matchElementLineGuid(cur, this._byLineGuid);
-					if (guid) {
-						matchedGuid = guid;
-						matchedEl = cur;
-					}
+					if (guid) matchedGuid = guid;
 				}
 				if (!blockEl && BLOCK_TAGS.has(cur.tagName)) {
 					blockEl = cur;
@@ -947,58 +1209,51 @@ class Plugin extends AppPlugin {
 				cur = cur.parentElement;
 			}
 
-			if (matchedGuid && matchedEl) {
+			if (!blockEl && m.target.parentElement && m.target.parentElement !== panelEl) {
+				blockEl = m.target.parentElement;
+			}
+			if (!blockEl || blockEl === panelEl) continue;
+
+			if (matchedGuid) {
 				const committed = this._byLineGuid.get(matchedGuid);
-				if (!committed) continue;
-				if (committed.lines === 0 && !committed.isCodeLine) continue;
-				if (!this._settings.includeCodeBlocks && (committed.isCodeBlock || committed.isCodeLine)) {
-					continue;
+				if (committed) {
+					if (committed.lines === 0 && !committed.isCodeLine) continue;
+					if (!this._settings.includeCodeBlocks && (committed.isCodeBlock || committed.isCodeLine)) {
+						continue;
+					}
 				}
-				const liveText = extractLiveTextFromNode(matchedEl);
-				const liveStats = computeTextStats(liveText);
-				this._liveByGuid.set(matchedGuid, {
-					baseStats: committed,
-					liveStats,
-					liveText
-				});
-				updated = true;
+			} else if (!this._settings.includeCodeBlocks && inCode) {
 				continue;
 			}
 
-			// Path 2: Fallback block container tracking when line GUIDs are not on DOM attributes
-			if (blockEl && blockEl !== panelEl) {
-				if (!this._settings.includeCodeBlocks) {
-					let codeCheck = blockEl;
-					let inCode = false;
-					while (codeCheck && codeCheck !== panelEl) {
-						if (codeCheck.tagName === 'PRE' || codeCheck.tagName === 'CODE') {
-							inCode = true;
-							break;
-						}
-						codeCheck = codeCheck.parentElement;
-					}
-					if (inCode) continue;
+			// Avoid nested double-counting if an ancestor block is already tracked
+			let trackedBlock = blockEl;
+			let anc = blockEl.parentElement;
+			while (anc && anc !== panelEl) {
+				if (this._liveByElement.has(anc)) {
+					trackedBlock = anc;
+					break;
 				}
-				// Avoid nested double-counting if an ancestor block is already tracked
-				let trackedBlock = blockEl;
-				let anc = blockEl.parentElement;
-				while (anc && anc !== panelEl) {
-					if (this._liveByElement.has(anc)) {
-						trackedBlock = anc;
-						break;
-					}
-					anc = anc.parentElement;
-				}
-				let list = fallbackMutationsByBlock.get(trackedBlock);
-				if (!list) {
-					list = [];
-					fallbackMutationsByBlock.set(trackedBlock, list);
-				}
-				list.push(m);
+				anc = anc.parentElement;
 			}
+
+			let bucket = mutationsByBlock.get(trackedBlock);
+			if (!bucket) {
+				bucket = { guid: matchedGuid, muts: [] };
+				mutationsByBlock.set(trackedBlock, bucket);
+			} else if (!bucket.guid && matchedGuid) {
+				bucket.guid = matchedGuid;
+			}
+			bucket.muts.push(m);
 		}
 
-		for (const [blockEl, blockMuts] of fallbackMutationsByBlock.entries()) {
+		if (mutationsByBlock.size === 0) return;
+
+		// Real DOM mutation observed -> supersede any pending optimistic guess
+		this._domHandledSeq = this._inputSeq;
+		this._resetOptimisticState();
+
+		for (const [blockEl, { guid, muts }] of mutationsByBlock.entries()) {
 			const liveText = extractLiveTextFromNode(blockEl);
 			const liveStats = computeTextStats(liveText);
 
@@ -1006,12 +1261,13 @@ class Plugin extends AppPlugin {
 			if (existing) {
 				existing.liveStats = liveStats;
 				existing.liveText = liveText;
+				if (!existing.guid && guid) existing.guid = guid;
 			} else {
 				const oldTextByNode = new Map();
 				const skipNodes = new Set();
 				const removedByParent = new Map();
 
-				for (const m of blockMuts) {
+				for (const m of muts) {
 					if (m.type === 'characterData') {
 						if (!oldTextByNode.has(m.target)) {
 							oldTextByNode.set(m.target, m.oldValue || '');
@@ -1043,25 +1299,35 @@ class Plugin extends AppPlugin {
 				const baseStats = computeTextStats(beforeText);
 
 				this._liveByElement.set(blockEl, {
+					guid,
 					baseStats,
 					liveStats,
 					liveText
 				});
 			}
-			updated = true;
 		}
 
-		if (fallbackMutationsByBlock.size > 0) {
-			this._scheduleFallbackStaleCleanup();
-		}
-
-		if (updated) {
-			this._scheduleStatusBarUpdate();
-		}
+		this._scheduleFallbackStaleCleanup();
+		// Synchronous label update in the mutation microtask -> painted on the exact same frame (0ms lag)
+		this._updateStatusBar(true);
 	}
 
-	_reconcileFallbackOverlays(committedText) {
+	_reconcileLiveOverlays(committedGuid, committedText) {
+		this._domHandledSeq = this._inputSeq;
+		this._resetOptimisticState();
+
 		if (!this._liveByElement || this._liveByElement.size === 0) return;
+
+		let removedByGuid = false;
+		if (committedGuid) {
+			for (const [el, entry] of this._liveByElement.entries()) {
+				if (entry.guid === committedGuid) {
+					this._liveByElement.delete(el);
+					removedByGuid = true;
+				}
+			}
+		}
+		if (removedByGuid) return;
 
 		if (this._liveByElement.size === 1) {
 			this._liveByElement.clear();
@@ -1249,8 +1515,7 @@ class Plugin extends AppPlugin {
 			this._totalLines += nextEntry.lines - prevEntry.lines;
 
 			this._byLineGuid.set(guid, nextEntry);
-			this._liveByGuid.delete(guid);
-			this._reconcileFallbackOverlays(committedText);
+			this._reconcileLiveOverlays(guid, committedText);
 			this._updateStatusBar();
 		});
 
@@ -1273,8 +1538,7 @@ class Plugin extends AppPlugin {
 				this._recalcDirty = true;
 				return;
 			}
-			this._liveByGuid.delete(guid);
-			this._liveByElement.clear();
+			this._clearLiveOverlays();
 			const prev = this._byLineGuid.get(guid);
 			if (prev) {
 				this._totalWords -= prev.words;
@@ -1318,7 +1582,9 @@ class Plugin extends AppPlugin {
 		const guid = record ? record.guid : null;
 
 		if (guid) {
-			this._attachPanelObserver(panelEl);
+			this._attachPanelObserver(
+				panelEl || (typeof document !== 'undefined' && document.body ? document.body : null)
+			);
 		} else {
 			this._disconnectPanelObserver();
 		}
@@ -1370,7 +1636,9 @@ class Plugin extends AppPlugin {
 				}
 			}
 
-			this._attachPanelObserver(panelEl);
+			this._attachPanelObserver(
+				panelEl || (typeof document !== 'undefined' && document.body ? document.body : null)
+			);
 
 			const targetRecord = record;
 			const targetGuid = targetRecord.guid;
@@ -1467,23 +1735,6 @@ class Plugin extends AppPlugin {
 		}
 	}
 
-	_scheduleStatusBarUpdate() {
-		if (this._unloaded) return;
-		if (typeof requestAnimationFrame === 'function') {
-			if (this._renderRaf != null) return;
-			this._renderRaf = requestAnimationFrame(() => {
-				this._renderRaf = null;
-				if (!this._unloaded) this._updateStatusBar();
-			});
-			return;
-		}
-		if (this._renderTimer != null) return;
-		this._renderTimer = setTimeout(() => {
-			this._renderTimer = null;
-			if (!this._unloaded) this._updateStatusBar();
-		}, 16);
-	}
-
 	_scheduleSelectionUpdate() {
 		if (this._unloaded) return;
 		if (typeof requestAnimationFrame === 'function') {
@@ -1559,16 +1810,6 @@ class Plugin extends AppPlugin {
 		let liveCharsNoSpaces = 0;
 		let liveSentences = 0;
 
-		if (this._liveByGuid && this._liveByGuid.size > 0) {
-			for (const entry of this._liveByGuid.values()) {
-				liveWords += entry.liveStats.words - entry.baseStats.words;
-				liveChars += entry.liveStats.characters - entry.baseStats.characters;
-				liveCharsNoSpaces +=
-					entry.liveStats.charactersNoSpaces - entry.baseStats.charactersNoSpaces;
-				liveSentences += entry.liveStats.sentences - entry.baseStats.sentences;
-			}
-		}
-
 		if (this._liveByElement && this._liveByElement.size > 0) {
 			for (const [el, entry] of this._liveByElement.entries()) {
 				if (el && el.isConnected === false) continue;
@@ -1578,6 +1819,10 @@ class Plugin extends AppPlugin {
 					entry.liveStats.charactersNoSpaces - entry.baseStats.charactersNoSpaces;
 				liveSentences += entry.liveStats.sentences - entry.baseStats.sentences;
 			}
+		} else if (this._optimisticDelta) {
+			liveWords += this._optimisticDelta.words;
+			liveChars += this._optimisticDelta.characters;
+			liveCharsNoSpaces += this._optimisticDelta.charactersNoSpaces;
 		}
 
 		return {
@@ -1664,7 +1909,22 @@ class Plugin extends AppPlugin {
 		return `${noteSummary}\nClick for details & display options`;
 	}
 
-	_updateStatusBar() {
+	_scheduleTooltipRefresh() {
+		if (this._tooltipTimer != null) {
+			clearTimeout(this._tooltipTimer);
+		}
+		this._tooltipTimer = setTimeout(() => {
+			this._tooltipTimer = null;
+			if (this._unloaded || !this._statusBarItem || !this._activeRecordGuid) return;
+			const tooltip = this._formatTooltip(this._getNoteTotals(), this._selectionStats);
+			if (this._lastRenderedTooltip !== tooltip) {
+				this._statusBarItem.setTooltip(tooltip);
+				this._lastRenderedTooltip = tooltip;
+			}
+		}, TOOLTIP_IDLE_DELAY_MS);
+	}
+
+	_updateStatusBar(fastLabelOnly = false) {
 		if (!this._statusBarItem || this._unloaded) return;
 
 		if (!this._activeRecordGuid) {
@@ -1700,12 +1960,18 @@ class Plugin extends AppPlugin {
 		const totals = this._getNoteTotals();
 		const selection = this._selectionStats;
 		const label = this._formatStatusLabel(totals, selection);
-		const tooltip = this._formatTooltip(totals, selection);
 
 		if (this._lastRenderedLabel !== label) {
 			this._statusBarItem.setLabel(label);
 			this._lastRenderedLabel = label;
 		}
+
+		if (fastLabelOnly) {
+			this._scheduleTooltipRefresh();
+			return;
+		}
+
+		const tooltip = this._formatTooltip(totals, selection);
 		if (this._lastRenderedTooltip !== tooltip) {
 			this._statusBarItem.setTooltip(tooltip);
 			this._lastRenderedTooltip = tooltip;

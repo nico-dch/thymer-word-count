@@ -25,9 +25,10 @@ function createTestHarness(initialCustom = {}) {
 	const savedConfigs = [];
 
 	const docListeners = new Map();
+	const winListeners = new Map();
 	const observers = [];
-	const panelNode = { id: 'panel-root', nodeType: 1, tagName: 'DIV', className: 'panel', childNodes: [] };
-	const insideNode = { id: 'editor-text', nodeType: 1, tagName: 'DIV', parentElement: panelNode, childNodes: [] };
+	const panelNode = { id: 'panel-root', nodeType: 1, tagName: 'DIV', className: 'panel cursor-text', childNodes: [] };
+	const insideNode = { id: 'editor-text', nodeType: 1, tagName: 'DIV', className: 'multi-line', parentElement: panelNode, childNodes: [] };
 	const outsideNode = { id: 'sidebar-text', nodeType: 1, tagName: 'DIV', parentElement: null, childNodes: [] };
 	panelNode.contains = (node) => node === panelNode || node === insideNode;
 
@@ -201,7 +202,22 @@ function createTestHarness(initialCustom = {}) {
 			}
 		},
 		window: {
-			getSelection: () => currentSelection
+			getSelection: () => currentSelection,
+			addEventListener: (name, fn) => {
+				let list = winListeners.get(name);
+				if (!list) {
+					list = [];
+					winListeners.set(name, list);
+				}
+				list.push(fn);
+			},
+			removeEventListener: (name, fn) => {
+				const list = winListeners.get(name);
+				if (!list) return;
+				const idx = list.indexOf(fn);
+				if (idx !== -1) list.splice(idx, 1);
+				if (list.length === 0) winListeners.delete(name);
+			}
 		},
 		navigator: {
 			clipboard: {
@@ -216,6 +232,10 @@ function createTestHarness(initialCustom = {}) {
 	function dispatchDocEvent(name, eventObj = {}) {
 		const list = docListeners.get(name) || [];
 		for (const fn of [...list]) {
+			fn(eventObj);
+		}
+		const wList = winListeners.get(name) || [];
+		for (const fn of [...wList]) {
 			fn(eventObj);
 		}
 	}
@@ -266,6 +286,7 @@ function createTestHarness(initialCustom = {}) {
 		savedConfigs,
 		eventListeners,
 		docListeners,
+		winListeners,
 		observers,
 		panelNode,
 		dispatchDocEvent,
@@ -579,7 +600,16 @@ test('instant live DOM updates while typing (GUID and fallback paths) and seamle
 	assert.equal(h.observers.length, 1);
 	const observer = h.observers[0];
 
-	// 1. GUID-matched line element updates immediately on keystroke before lineitem.updated arrives
+	// 1. GUID-matched line element inside cursor-text + multi-line wrapper updates SYNCHRONOUSLY (0ms)
+	const wrapperEl = {
+		nodeType: 1,
+		tagName: 'DIV',
+		className: 'editor-body cursor-text multi-line has-placeholder',
+		parentElement: h.panelNode,
+		isConnected: true,
+		getAttribute: () => null,
+		childNodes: []
+	};
 	const textNode1 = { nodeType: 3, nodeValue: 'Hello world\u200B' };
 	const caretNode = {
 		nodeType: 1,
@@ -591,7 +621,7 @@ test('instant live DOM updates while typing (GUID and fallback paths) and seamle
 		nodeType: 1,
 		tagName: 'DIV',
 		className: 'listview-line',
-		parentElement: h.panelNode,
+		parentElement: wrapperEl,
 		isConnected: true,
 		getAttribute: (a) => (a === 'data-guid' ? 'line-guid-1' : null),
 		childNodes: [textNode1, caretNode]
@@ -601,13 +631,11 @@ test('instant live DOM updates while typing (GUID and fallback paths) and seamle
 
 	// Mutation WITHOUT a typing event should be ignored
 	observer.trigger([{ type: 'characterData', target: textNode1, oldValue: 'Hello' }]);
-	await new Promise((r) => setTimeout(r, 30));
 	assert.equal(h.statusBarHandle.label, '2 words · 10 characters');
 
-	// Now simulate typing a character (keydown arms the live window)
+	// Now simulate typing a character (keydown arms the live window) -> updates SYNCHRONOUSLY (0ms, no await!)
 	h.dispatchDocEvent('keydown', { key: 'd' });
 	observer.trigger([{ type: 'characterData', target: textNode1, oldValue: 'Hello' }]);
-	await new Promise((r) => setTimeout(r, 30));
 	// "Hello world" (2 words, 11 chars, zero-width stripped, caret text ignored) + "Alpha" (1 word, 5 chars) = 3 words, 16 chars
 	assert.equal(h.statusBarHandle.label, '3 words · 16 characters');
 
@@ -620,7 +648,6 @@ test('instant live DOM updates while typing (GUID and fallback paths) and seamle
 			removedNodes: []
 		}
 	]);
-	await new Promise((r) => setTimeout(r, 30));
 	assert.equal(h.statusBarHandle.label, '3 words · 16 characters');
 
 	// Authoritative lineitem.updated arrives later -> seamless handoff with zero jump
@@ -632,13 +659,13 @@ test('instant live DOM updates while typing (GUID and fallback paths) and seamle
 	});
 	assert.equal(h.statusBarHandle.label, '3 words · 16 characters');
 
-	// 2. Fallback path (no data-guid attribute on DOM element)
+	// 2. Fallback path (no data-guid attribute on DOM element) -> synchronous 0ms update
 	const textNode2 = { nodeType: 3, nodeValue: 'Alpha beta' };
 	const lineEl2 = {
 		nodeType: 1,
 		tagName: 'DIV',
 		className: 'editor-line',
-		parentElement: h.panelNode,
+		parentElement: wrapperEl,
 		isConnected: true,
 		getAttribute: () => null,
 		childNodes: [textNode2]
@@ -647,7 +674,6 @@ test('instant live DOM updates while typing (GUID and fallback paths) and seamle
 
 	h.dispatchDocEvent('input');
 	observer.trigger([{ type: 'characterData', target: textNode2, oldValue: 'Alpha' }]);
-	await new Promise((r) => setTimeout(r, 30));
 	// +1 word, +5 chars => 4 words, 21 chars immediately
 	assert.equal(h.statusBarHandle.label, '4 words · 21 characters');
 
@@ -655,7 +681,6 @@ test('instant live DOM updates while typing (GUID and fallback paths) and seamle
 	textNode2.nodeValue = 'Alpha beta!';
 	h.dispatchDocEvent('input');
 	observer.trigger([{ type: 'characterData', target: textNode2, oldValue: 'Alpha beta' }]);
-	await new Promise((r) => setTimeout(r, 30));
 	assert.equal(h.statusBarHandle.label, '4 words · 22 characters');
 
 	// Commit arrives -> reconciles cleanly with zero drift
@@ -667,8 +692,46 @@ test('instant live DOM updates while typing (GUID and fallback paths) and seamle
 	});
 	assert.equal(h.statusBarHandle.label, '4 words · 22 characters');
 
-	// Unload disconnects observer and removes all document listeners
+	// 3. Optimistic per-character fallback when NO DOM mutation occurs (e.g. typing mid-word before commit)
+	// Also verifies keydown + beforeinput for same key does NOT double-count!
+	h.dispatchDocEvent('keydown', { key: ' ' });
+	h.dispatchDocEvent('beforeinput', { type: 'beforeinput', inputType: 'insertText', data: ' ' });
+	await new Promise((r) => setTimeout(r, 20));
+	assert.equal(h.statusBarHandle.label, '4 words · 23 characters');
+
+	h.dispatchDocEvent('keydown', { key: 'h' });
+	h.dispatchDocEvent('beforeinput', { type: 'beforeinput', inputType: 'insertText', data: 'h' });
+	await new Promise((r) => setTimeout(r, 20));
+	assert.equal(h.statusBarHandle.label, '5 words · 24 characters');
+
+	h.dispatchDocEvent('keydown', { key: 'i' });
+	h.dispatchDocEvent('beforeinput', { type: 'beforeinput', inputType: 'insertText', data: 'i' });
+	await new Promise((r) => setTimeout(r, 20));
+	assert.equal(h.statusBarHandle.label, '5 words · 25 characters');
+
+	// Backspace reverses the last optimistic character cleanly
+	h.dispatchDocEvent('keydown', { key: 'Backspace' });
+	await new Promise((r) => setTimeout(r, 20));
+	assert.equal(h.statusBarHandle.label, '5 words · 24 characters');
+
+	// Typing inside an <input> (e.g. command palette / search box) is ignored
+	const searchInput = { nodeType: 1, tagName: 'INPUT', className: 'cmdpal-input' };
+	h.dispatchDocEvent('keydown', { key: 'z', target: searchInput });
+	await new Promise((r) => setTimeout(r, 20));
+	assert.equal(h.statusBarHandle.label, '5 words · 24 characters');
+
+	// Commit arrives for "Alpha beta! h" -> snaps to authoritative count with zero drift
+	h.emit('lineitem.updated', {
+		recordGuid: 'rec-live',
+		lineItemGuid: 'line-guid-2',
+		hasSegments: () => true,
+		getSegments: () => [{ type: 'text', text: 'Alpha beta! h' }]
+	});
+	assert.equal(h.statusBarHandle.label, '5 words · 24 characters');
+
+	// Unload disconnects observer and removes all document + window listeners
 	plugin.onUnload();
 	assert.equal(observer.disconnected, true);
 	assert.equal(h.docListeners.size, 0);
+	assert.equal(h.winListeners.size, 0);
 });
